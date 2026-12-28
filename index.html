@@ -481,6 +481,8 @@ ruby rt{font-size:.50em;font-weight:400;opacity:.82;letter-spacing:0;user-select
 .hub-stats .stat{ padding:8px 6px }
 .hub-stats .stat b{ font-size:21px; line-height:1.2 }
 .hub-stats .stat span{ font-size:11px; margin-top:1px; display:block }
+.hub-stats .stat .beststk{ display:block; font-style:normal; font-family:var(--zh); font-size:10px;
+  color:var(--muted); margin-top:2px; opacity:.85; font-variant-numeric:tabular-nums; line-height:1.2 }
 .hub-prog{ padding:11px 14px 12px; display:flex; flex-direction:column; gap:7px }
 .hub-prog .pbar{ height:10px }
 .hub-prog .pnum{ font-size:14.5px }
@@ -6386,10 +6388,12 @@ function save(k,v){ try{ localStorage.setItem(k,JSON.stringify(v)); }catch(e){} 
      之後要再調還是調得動，只是不再是預設。*/
   if(S.vrev !== 1){ S.pitch = 1; S.lively = false; S.vrev = 1; save('jp_set', S); }
   P = load('jp_prog',{})||{};
-  ST = load('jp_stats',null) || {days:{},streak:0,last:''};
+  ST = load('jp_stats',null) || {days:{},streak:0,bestStreak:0,last:'',shield:{},cards:0,cardsAt:0,cardOn:'',xp:0};
   if(!ST.days) ST.days={};
   if(!ST.shield) ST.shield={};
   if(ST.cards==null) ST.cards=0;
+  if(ST.cardsAt==null) ST.cardsAt=0;
+  if(ST.bestStreak==null) ST.bestStreak=0;
   if(ST.xp==null) ST.xp=0;
   /* 等級是後來才加的。老使用者直接從 Lv.1 開始很怪 —— 練習進度明明就在那裡。
      用同一套 XP 規則把已經累積的熟練度換算回去。這不是送分，是補發已經賺到的。*/
@@ -6451,7 +6455,14 @@ function applyBackup(txt, done){
   var n = Object.keys(o.prog).length;
   P = o.prog; saveProg();
   if(o.stats){ ST = o.stats;
-    if(!ST.days) ST.days={}; if(!ST.shield) ST.shield={}; if(ST.cards==null) ST.cards=0;
+    if(!ST.days) ST.days={}; if(!ST.shield) ST.shield={};
+    if(ST.cards==null) ST.cards=0;
+    if(ST.cardsAt==null) ST.cardsAt=0;
+    if(ST.bestStreak==null) ST.bestStreak=0;
+    migrateDays();
+    spendCard(true);
+    ST.streak = calcStreak();
+    ST.bestStreak = Math.max(ST.bestStreak||0, calcBestStreak(), ST.streak);
     saveStats(); }
   if(o.set) for(var k in DEF) if(k in o.set) S[k] = o.set[k];
   saveSet();
@@ -6869,8 +6880,25 @@ function mergeSave(remote){
   if(rs.days) for(var d in rs.days)
     ST.days[d] = Math.max(ST.days[d]||0, rs.days[d]||0);
   if(rs.shield){ ST.shield = ST.shield||{};
-    for(var sd in rs.shield) ST.shield[sd] = rs.shield[sd]; }
-  ST.cards = Math.max(ST.cards||0, rs.cards||0);
+    for(var sd in rs.shield){
+      var rv = rs.shield[sd];
+      if(!rv) continue;
+      /* 若同一天兩邊都有保護紀錄，保留舊版 1（相容舊玩家不掉天數） */
+      ST.shield[sd] = (ST.shield[sd] === 1 || rv === 1) ? 1 : rv;
+    }
+  }
+  if(rs.cardOn && (!ST.cardOn || rs.cardOn > ST.cardOn)) ST.cardOn = rs.cardOn;
+  if(rs.last && (!ST.last || rs.last > ST.last)) ST.last = rs.last;
+  /* 果凍張數：有 cardsAt 時間戳記時以較新的為準，避免手機剛消耗果凍被電腦舊快取蓋回來 */
+  var lAt = ST.cardsAt || 0, rAt = rs.cardsAt || 0;
+  if(lAt > 0 && rAt > 0){
+    if(rAt > lAt){ ST.cards = rs.cards || 0; ST.cardsAt = rAt; }
+  } else if(rAt > 0){
+    ST.cards = rs.cards || 0; ST.cardsAt = rAt;
+  } else if(lAt <= 0){
+    ST.cards = Math.max(ST.cards || 0, rs.cards || 0);
+  }
+  ST.cards = Math.max(0, Math.min(JELLY_MAX, ST.cards || 0));
   ST.xp    = Math.max(ST.xp||0,    rs.xp||0);
   ST.bk    = Math.max(ST.bk||0,    rs.bk||0);
   if(rs.xpSeed) ST.xpSeed = 1;               /* 別在另一台又補發一次 */
@@ -6891,6 +6919,9 @@ function mergeSave(remote){
   }
   var rset = remote.set || {};
   SYNC_SET.forEach(function(k){ if(k in rset) S[k] = rset[k]; });
+  spendCard(true);
+  ST.streak = calcStreak();
+  ST.bestStreak = Math.max(ST.bestStreak||0, rs.bestStreak||0, calcBestStreak(), ST.streak);
   saveProg(); saveStats(); saveSet();
   return changed;
 }
@@ -6902,6 +6933,8 @@ async function fbPush(){
     var m = await fbLoad();
     var body = { v:1, at:Date.now(), prog:packProg(),
       stats:{ days:ST.days||{}, shield:ST.shield||{}, cards:ST.cards||0,
+              cardsAt:ST.cardsAt||0, cardOn:ST.cardOn||'',
+              streak:ST.streak||0, bestStreak:ST.bestStreak||0, last:ST.last||'',
               xp:ST.xp||0, bk:ST.bk||0, xpSeed:ST.xpSeed||0, q:ST.q||null },
       set:{} };
     SYNC_SET.forEach(function(k){ body.set[k] = S[k]; });
@@ -7025,7 +7058,7 @@ function clearRestoreLink(){
 }
 function applyRestoreLink(o){
   if(o.xp != null){ ST.xp = Math.max(ST.xp||0, +o.xp||0); ST.xpSeed = 1; }
-  if(o.cards != null) ST.cards = Math.max(ST.cards||0, Math.min(JELLY_MAX, +o.cards||0));
+  if(o.cards != null){ ST.cards = Math.max(ST.cards||0, Math.min(JELLY_MAX, +o.cards||0)); ST.cardsAt = Date.now(); }
   if(o.streak > 0){
     /* 連續天數是從練習紀錄回推的，不是一個欄位。補 N 天、結束在昨天，
        今天留空 —— 這樣他今天一練就接到 N+1，不會因為「今天算過了」而斷掉。*/
@@ -7059,6 +7092,7 @@ function applyRestoreLink(o){
   }
   if(o.worn != null && gearById(o.worn)) S.worn = o.worn;
   ST.streak = calcStreak();
+  ST.bestStreak = Math.max(ST.bestStreak||0, calcBestStreak(), ST.streak);
   saveStats(); saveProg(); saveSet();
   if(typeof fbAuto === 'function') fbAuto();     /* 有登入就順便推上雲端 */
 }
@@ -7162,6 +7196,13 @@ function keyShift(key, n){
   d.setDate(d.getDate()+n);
   return d.getFullYear()+'-'+pad2(d.getMonth()+1)+'-'+pad2(d.getDate());
 }
+function dayDiff(a, b){
+  var pa = String(a).split('-'), pb = String(b).split('-');
+  if(pa.length!==3 || pb.length!==3) return 0;
+  var ta = Date.UTC(+pa[0], +pa[1]-1, +pa[2]);
+  var tb = Date.UTC(+pb[0], +pb[1]-1, +pb[2]);
+  return Math.round((tb - ta) / 86400000);
+}
 /* 舊版的 key 沒補零（2026-1-5），新版有（2026-01-05）。
    不轉的話舊紀錄會對不上，連續天數還是會斷。*/
 function migrateDays(){
@@ -7193,45 +7234,94 @@ function migrateDays(){
   /* 更新當下如果今天已經練夠題數了，卡直接給，不用再多答一題才發 */
   var today = dayKey();
   if((ST.days[today]||0) >= JELLY_NEED && ST.cardOn !== today && (ST.cards||0) < JELLY_MAX){
-    ST.cards = (ST.cards||0)+1; ST.cardOn = today;
+    ST.cards = (ST.cards||0)+1; ST.cardsAt = Date.now(); ST.cardOn = today;
   }
   ST.v = 2;
   saveStats();
 }
 
-/* 從實際練習紀錄回推連續天數。保護卡蓋掉的那天也算有練。*/
+/* 從實際練習紀錄回推連續天數（方案 2A 凍結搭橋）：
+   - 實際練習（ST.days[d] > 0）或舊版保護/補償（ST.shield[d] === 1）：計 +1 天（舊玩家零掉天數）
+   - 新版果凍凍結（ST.shield[d] === 2）：搭橋保住連續不斷，但不灌水 +1 */
 function calcStreak(){
   var cur = dayKey(), n = 0;
-  if(!ST.days[cur] && !ST.shield[cur]) cur = keyShift(cur,-1);   /* 今天還沒練，從昨天起算 */
-  while(ST.days[cur] || (ST.shield && ST.shield[cur])){ n++; cur = keyShift(cur,-1); }
+  if(!ST.days[cur] && !(ST.shield && ST.shield[cur])) cur = keyShift(cur,-1);   /* 今天還沒練，從昨天起算 */
+  while(ST.days[cur] || (ST.shield && ST.shield[cur])){
+    if(ST.days[cur] || (ST.shield && ST.shield[cur] === 1)) n++;
+    cur = keyShift(cur,-1);
+  }
   return n;
 }
-/* 如果昨天（或往前幾天）空著而手上有保護卡，就自動用掉一張把它補起來。
-   一次只補一天，連續缺兩天以上就是真的中斷了。*/
-function spendCard(){
-  var today = dayKey();
-  if(!ST.days[today]) return 0;              /* 今天自己要先有練才談得上延續 */
-  var y = keyShift(today,-1);
-  if(ST.days[y] || ST.shield[y]) return 0;   /* 昨天本來就有，不用補 */
-  var before = keyShift(y,-1);
-  if(!ST.days[before] && !ST.shield[before]) return 0;  /* 前天也空的，斷太久了 */
-  if((ST.cards||0) <= 0) return 0;
-  ST.cards--; ST.shield[y] = 1; ST.usedOn = today;
-  saveStats();
-  return 1;
+/* 從歷史紀錄回推最高連續天數（支援 shield===1 計天、shield===2 搭橋） */
+function calcBestStreak(){
+  var map = {}, dk = ST.days || {}, sk = ST.shield || {}, k;
+  for(k in dk) if(dk[k] > 0 && /^\d{4}-\d{2}-\d{2}$/.test(k)) map[k] = 1;
+  for(k in sk) if(sk[k] && /^\d{4}-\d{2}-\d{2}$/.test(k)) map[k] = 1;
+  var dates = Object.keys(map).sort();
+  var best = 0, run = 0, prev = '';
+  for(var i=0; i<dates.length; i++){
+    var d = dates[i];
+    if(!prev || dayDiff(prev, d) !== 1) run = 0;
+    if((dk[d]||0) > 0 || sk[d] === 1) run++;
+    if(run > best) best = run;
+    prev = d;
+  }
+  return best;
 }
-function countDay(){
+/* 方案 1A（開 App 自動凍結，支援連續缺席多天、最多消耗手上果凍數）：
+   - 找出 today 之前最近一次有練或已保護的日期 lastActive
+   - 計算兩者之間缺了幾天 K；若 1 <= K <= 可用果凍數，自動將缺席日填上 shield=2（搭橋不灌水）
+   - 若 K > 可用果凍數，代表保不住，不浪費任何果凍
+   - 今天剛賺到的果凍（cardOn === today）不能拿去倒填昨天 */
+function spendCard(noPush){
+  var today = dayKey();
+  var cards = ST.cards || 0;
+  var avail = Math.max(0, cards - (ST.cardOn === today ? 1 : 0));
+  if(avail <= 0) return 0;
+  var dk = ST.days || {}, sk = ST.shield || {}, lastActive = '', k;
+  for(k in dk) if(dk[k] > 0 && /^\d{4}-\d{2}-\d{2}$/.test(k) && k < today && k > lastActive) lastActive = k;
+  for(k in sk) if(sk[k] && /^\d{4}-\d{2}-\d{2}$/.test(k) && k < today && k > lastActive) lastActive = k;
+  if(!lastActive) return 0;
+  var K = dayDiff(lastActive, today) - 1;
+  if(K < 1 || K > avail) return 0;
+  /* 確認 lastActive 之前真的有連續天數值得保護，不空燒果凍 */
+  var probe = lastActive, baseStk = 0;
+  while((dk[probe] > 0) || sk[probe]){
+    if((dk[probe] > 0) || sk[probe] === 1) baseStk++;
+    probe = keyShift(probe, -1);
+  }
+  if(baseStk <= 0) return 0;
+  ST.shield = ST.shield || {};
+  for(var i=1; i<=K; i++){
+    var md = keyShift(today, -i);
+    if(!(dk[md] > 0) && !ST.shield[md]) ST.shield[md] = 2;
+  }
+  ST.cards = Math.max(0, cards - K);
+  ST.cardsAt = Date.now();
+  ST.usedCount = (ST.usedOn === today ? (ST.usedCount || 0) : 0) + K;
+  ST.usedOn = today;
+  ST.streak = calcStreak();
+  ST.bestStreak = Math.max(ST.bestStreak || 0, ST.streak);
+  if(noPush) save('jp_stats', ST);
+  else saveStats();
+  return K;
+}
+function countDay(add){
+  var inc = Math.max(1, (add|0) || 1);
+  /* 先結算之前缺席日的自動凍結，再計入今天的題數與發果凍，避免今天賺的果凍被拿去補昨天 */
+  spendCard();
   var t = dayKey();
-  ST.days[t] = (ST.days[t]||0) + 1;
+  ST.days[t] = (ST.days[t]||0) + inc;
   ST.last = t;
-  /* 練滿一定題數就發一張保護卡，一天最多一張 */
+  /* 練滿一定題數就發一個果凍，一天最多一個 */
   if(ST.days[t] >= JELLY_NEED && ST.cardOn !== t && (ST.cards||0) < JELLY_MAX){
     ST.cards = (ST.cards||0) + 1;
+    ST.cardsAt = Date.now();
     ST.cardOn = t;
     ST.gotCard = t;
   }
-  spendCard();
   ST.streak = calcStreak();
+  ST.bestStreak = Math.max(ST.bestStreak||0, ST.streak);
   saveStats();
 }
 /* 答錯只退一級，不歸零——一次失誤不該抹掉之前累積的進度 */
@@ -8720,17 +8810,20 @@ function n5Notices(stk, cards){
     }
   }
   if(ST.usedOn === dayKey()){
+    var uc = ST.usedCount || 1;
     h += '<div class="banner jellyban">'+guide('good','sm')+
-      '<div>昨天沒練到，プク <b>吃掉一個果凍</b>，幫你把那天補起來了，連續紀錄沒斷。'+
-      '還剩 '+jellyRow(cards)+'。</div></div>';
-    delete ST.usedOn; saveStats();
+      '<div>'+(uc>1
+        ? '這幾天沒練，プク <b>吃掉了 '+uc+' 個果凍</b>，幫你保住了連續 <b>'+stk+' 天</b>！'
+        : '昨天沒練，プク <b>吃掉了一個果凍</b>，幫你保住了連續 <b>'+stk+' 天</b>！')+
+      (cards ? '還剩 '+jellyRow(cards)+'。' : '果凍已經用完了，今天練滿 '+JELLY_NEED+' 題就能再存一個！')+'</div></div>';
+    delete ST.usedOn; delete ST.usedCount; saveStats();
   }
   if(ST.gotCard === dayKey()){
     h += '<div class="banner good jellyban">'+guide('streak','sm')+
       '<div>今天練滿 '+JELLY_NEED+' 題，<b>給プク一個果凍</b>！目前 '+jellyRow(cards)+
       '（最多 '+JELLY_MAX+' 個）。哪天真的沒空，牠會自己吃掉一個幫你擋住。</div></div>';
     delete ST.gotCard; saveStats();
-  } else if(stk>0 && cards<JELLY_MAX && todayCount()<JELLY_NEED){
+  } else if(cards<JELLY_MAX && todayCount()<JELLY_NEED){
     h += '<div class="note zh">今天再練 <b>'+(JELLY_NEED-todayCount())+'</b> 題，就能再給プク一個果凍'+
          '（目前 '+jellyRow(cards)+'，最多 '+JELLY_MAX+' 個）。'+
          '漏掉一天的時候，牠會吃掉一個幫你補上。</div>';
@@ -8738,12 +8831,15 @@ function n5Notices(stk, cards){
   return h;
 }
 function statusHubHTML(t, label, unit, stk, cards, thirdVal, thirdLbl, thirdCol){
+  var best = Math.max(ST.bestStreak||0, stk||0);
   return '<div class="card hub">'+
     '<div class="hub-xp xphome">'+xpBarHTML(ST.xp||0,{closet:true})+'</div>'+
     '<div class="hub-stats">'+
       '<div class="stat"><b>'+todayCount()+'</b><span>今日題數</span></div>'+
       '<div class="stat"><b style="color:'+(stk>0?'var(--ok)':'var(--muted)')+'">'+stk+'</b>'+
-        '<span>連續天數'+(cards?' '+jellyRow(cards):'')+'</span></div>'+
+        '<span>連續天數'+(cards?' '+jellyRow(cards):'')+'</span>'+
+        (best>0?'<em class="beststk">最高 '+best+' 天</em>':'')+
+      '</div>'+
       '<div class="stat"><b style="color:'+(thirdVal?thirdCol:'var(--muted)')+'">'+thirdVal+'</b>'+
         '<span>'+esc(thirdLbl)+'</span></div>'+
     '</div>'+
@@ -8759,6 +8855,7 @@ function homeScreen(){
      收起來而已，進度都還在，設定裡隨時可以切回來。*/
   if(S.n5only) return n5HomeScreen(true);
   wake(false);
+  spendCard();
   var t = tally(), due = dueList().length, ready = checkList().length;
   var stk = calcStreak(), cards = ST.cards||0;
   var h = pukuBubble(stk, todayCount(), t, 'md');
@@ -8870,6 +8967,7 @@ function n5Say(o){
 /* ══════════ N5 首頁 ══════════ */
 function n5HomeScreen(isHome){
   wake(false);
+  if(isHome) spendCard();
   var t = n5Tally();
   var stk = calcStreak(), jelly = ST.cards||0;
   var h = isHome
@@ -9535,9 +9633,11 @@ function n5MockRun(paper){
 
   function finish(){
     stopSpeak(); clearInterval(timer);
-    /* 模擬測驗不影響熟練度，但「今天有沒有練」當然要算它一份，
-       不然整天只考模擬測驗的那天會被當成沒練，連續天數就斷了。*/
-    countDay();
+    /* 模擬測驗不影響熟練度，但「今天有沒有練」與作答題數當然要算進去，
+       不然整天只考模擬測驗的那天會被當成沒練，或連一顆果凍都拿不到。*/
+    var answered = 0;
+    for(var ai=0; ai<paper.length; ai++) if(ans[ai] != null) answered++;
+    countDay(Math.max(1, answered));
     var r = n5Score(paper, ans);
     /* 模擬測驗答對的題也算進每日任務。一次結算，不是一題一題加。*/
     var mokRight = paper.filter(function(o,k){ return ans[k] === n5Ans(o); }).length;
@@ -11504,7 +11604,7 @@ function openSheet(focus){
 
   PANEL.querySelector('#reset').onclick=function(){
     if(!window.confirm('確定要清除所有練習紀錄嗎？\n這會清空本地進度、連續天數與經驗值，並同步覆蓋雲端紀錄，無法復原。')) return;
-    P={}; ST={days:{},streak:0,last:'',shield:{},cards:0,xp:0,xpSeed:1,v:2}; saveProg(); saveStats();
+    P={}; ST={days:{},streak:0,bestStreak:0,last:'',shield:{},cards:0,cardsAt:Date.now(),cardOn:'',xp:0,xpSeed:1,v:2}; saveProg(); saveStats();
     PANEL.querySelector('#reset').textContent='已清除';
     if(nav.length===1) draw();
   };
@@ -11526,6 +11626,7 @@ document.addEventListener('keydown',function(e){
 migrateDays();
 spendCard();
 ST.streak = calcStreak();
+ST.bestStreak = Math.max(ST.bestStreak||0, calcBestStreak(), ST.streak);
 saveStats();
 var _rl = readRestoreLink();
 nav = _rl ? [{ r:function(){ return restoreScreen(_rl); }, t:'還原連結', c:'#8F76D6' }]
