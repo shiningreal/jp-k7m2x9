@@ -1,5 +1,5 @@
 /* 離線快取：裝好之後沒網路也能練（語音辨識除外，那個一定要連網） */
-const CACHE = 'jp-kaiwa-v45';
+const CACHE = 'jp-kaiwa-v46';
 
 /* 沒有這兩個就沒有離線，所以它們一定要成功 */
 const CORE = ['./', './index.html'];
@@ -31,11 +31,11 @@ self.addEventListener('activate', e => {
   );
 });
 
-/* 雲端同步、登入驗證與 AI 助教 Worker 的連線絕對不能經過快取。
+/* 雲端同步與登入驗證的連線絕對不能經過快取。
    Firestore 的傳輸通道有一部分是 GET，被「快取優先」攔下來之後會一直拿到舊回應，
-   同步就會時好時壞、而且很難查。這些網域（含 gstatic 上的 Firebase SDK 與 workers.dev）一律直接走網路，
+   同步就會時好時壞、而且很難查。這些網域（含 gstatic 上的 Firebase SDK）一律直接走網路，
    只有字型（fonts.googleapis.com、fonts.gstatic.com）例外，那個要快取以便離線顯示日文字形。*/
-const LIVE = /(^|\.)googleapis\.com$|(^|\.)firebaseapp\.com$|(^|\.)firebaseio\.com$|(^|\.)google\.com$|(^|\.)gstatic\.com$|(^|\.)workers\.dev$/;
+const LIVE = /(^|\.)googleapis\.com$|(^|\.)firebaseapp\.com$|(^|\.)firebaseio\.com$|(^|\.)google\.com$|(^|\.)gstatic\.com$/;
 
 self.addEventListener('fetch', e => {
   const req = e.request;
